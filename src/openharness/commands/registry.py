@@ -2545,6 +2545,31 @@ def create_default_command_registry(
         )
     )
 
+    async def _kg_handler(args: str, context: CommandContext) -> CommandResult:
+        cwd = Path(context.cwd).expanduser().resolve()
+        tokens = args.split(maxsplit=1)
+        if not tokens:
+            return _handle_kg_usage(cwd)
+        action = tokens[0]
+        rest = tokens[1].strip() if len(tokens) == 2 else ""
+        if action == "stats":
+            return _handle_kg_stats(cwd)
+        if action == "init":
+            return _handle_kg_init()
+        if action == "prune":
+            return _handle_kg_prune(cwd)
+        if action == "reset":
+            return _handle_kg_reset(cwd, rest)
+        return _handle_kg_query(cwd, args.strip())
+
+    registry.register(
+        SlashCommand(
+            "kg",
+            "Query the project knowledge graph built from tool activity",
+            _kg_handler,
+        )
+    )
+
     for plugin_command in plugin_commands or ():
         if not plugin_command.user_invocable:
             continue
@@ -2727,6 +2752,140 @@ def _handle_memory_agent_command(args: str, context: CommandContext) -> CommandR
             f"- entrypoint: {get_agent_memory_entrypoint(context.cwd, agent_type, scope)}"
         )
     )
+
+
+def _handle_kg_usage(cwd: Path) -> CommandResult:
+    """Show where the graph lives and what can be done with it."""
+    from openharness.kg import graph_path, load_graph
+
+    path = graph_path(cwd)
+    graph = load_graph(cwd)
+    state = (
+        f"{len(graph.nodes)} nodes · {len(graph.edges)} edges"
+        if not graph.is_empty
+        else "empty — run /kg init to enable capture"
+    )
+    return CommandResult(
+        message=(
+            f"Knowledge graph: {state}\n"
+            f"Location: {path}\n"
+            "Commands: /kg ENTITY, /kg stats, /kg init, /kg prune, /kg reset --yes"
+        )
+    )
+
+
+def _handle_kg_query(cwd: Path, entity: str) -> CommandResult:
+    from openharness.kg import format_query_result, load_graph, query_graph
+
+    graph = load_graph(cwd)
+    result = query_graph(graph, entity, depth=2)
+    return CommandResult(message=format_query_result(result))
+
+
+def _handle_kg_stats(cwd: Path) -> CommandResult:
+    from openharness.kg import graph_path, load_graph
+
+    graph = load_graph(cwd)
+    if graph.is_empty:
+        return CommandResult(message="Knowledge graph is empty. Run /kg init to enable capture.")
+
+    path = graph_path(cwd)
+    try:
+        size_kb = path.stat().st_size / 1024
+    except OSError:
+        size_kb = 0.0
+
+    by_type: dict[str, int] = {}
+    for node in graph.nodes.values():
+        by_type[node.type] = by_type.get(node.type, 0) + 1
+    by_rel: dict[str, int] = {}
+    for edge in graph.edges.values():
+        by_rel[edge.rel] = by_rel.get(edge.rel, 0) + 1
+
+    top = sorted(graph.nodes.values(), key=lambda node: node.count, reverse=True)[:10]
+    lines = [
+        "Knowledge graph statistics",
+        f"  events ingested : {graph.stats.get('events_ingested', 0)}",
+        f"  nodes           : {len(graph.nodes)} ("
+        + ", ".join(f"{name} {count}" for name, count in sorted(by_type.items()))
+        + ")",
+        f"  edges           : {len(graph.edges)} ("
+        + ", ".join(f"{name} {count}" for name, count in sorted(by_rel.items()))
+        + ")",
+        f"  updated         : {graph.updated_at or 'never'}",
+        f"  file size       : {size_kb:.1f} KB",
+        f"  location        : {path}",
+        "",
+        "Most-observed entities:",
+    ]
+    lines.extend(f"  {node.count:>4}x  {node.id}" for node in top)
+    return CommandResult(message="\n".join(lines))
+
+
+def _handle_kg_init() -> CommandResult:
+    """Register the capture hook in settings.json, preserving existing hooks."""
+    from openharness.hooks.events import HookEvent
+    from openharness.hooks.schemas import CommandHookDefinition
+
+    command = "python -m openharness.kg.capture"
+    settings = load_settings()
+    event = HookEvent.POST_TOOL_USE.value
+    existing = list(settings.hooks.get(event, []))
+    if any(getattr(hook, "command", None) == command for hook in existing):
+        return CommandResult(message="Knowledge graph capture hook is already configured.")
+
+    existing.append(
+        CommandHookDefinition(
+            command=command,
+            timeout_seconds=5,
+            block_on_failure=False,
+            priority=-10,
+        )
+    )
+    settings.hooks[event] = existing
+    save_settings(settings)
+    return CommandResult(
+        message=(
+            "Registered the knowledge graph capture hook on post_tool_use.\n"
+            f"  command: {command}\n"
+            "  block_on_failure: false (a capture failure can never break a turn)\n"
+            "Restart the session to load it, then run a few tool calls and try /kg stats."
+        )
+    )
+
+
+def _handle_kg_prune(cwd: Path) -> CommandResult:
+    from openharness.kg import load_graph, save_graph
+    from openharness.kg.store import prune
+
+    graph = load_graph(cwd)
+    before = (len(graph.nodes), len(graph.edges))
+    graph = prune(graph)
+    save_graph(cwd, graph)
+    after = (len(graph.nodes), len(graph.edges))
+    if before == after:
+        return CommandResult(message=f"Nothing to prune ({after[0]} nodes, {after[1]} edges).")
+    return CommandResult(
+        message=(
+            f"Pruned {before[0] - after[0]} nodes and {before[1] - after[1]} edges. "
+            f"Now {after[0]} nodes, {after[1]} edges."
+        )
+    )
+
+
+def _handle_kg_reset(cwd: Path, args: str) -> CommandResult:
+    from openharness.kg import graph_path, reset_graph
+
+    if args.strip() != "--yes":
+        return CommandResult(
+            message=(
+                f"This deletes {graph_path(cwd)} and every relation in it.\n"
+                "Re-run as /kg reset --yes to confirm."
+            )
+        )
+    if reset_graph(cwd):
+        return CommandResult(message="Knowledge graph deleted.")
+    return CommandResult(message="No knowledge graph to delete.")
 
 
 def _resolve_memory_entry_path(memory_dir: Path, candidate: str) -> tuple[Path | None, bool]:

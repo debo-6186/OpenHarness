@@ -12,6 +12,7 @@ from openharness.config.paths import (
 )
 from openharness.config.settings import Settings
 from openharness.coordinator.coordinator_mode import get_coordinator_system_prompt, is_coordinator_mode
+from openharness.kg import format_graph_summary
 from openharness.memory import load_memory_prompt
 from openharness.memory.relevance import format_relevant_memories, select_relevant_memories
 from openharness.memory.usage import mark_memory_used
@@ -169,6 +170,12 @@ def build_runtime_system_prompt(
         )
         if memory_section:
             sections.append(memory_section)
+
+        # The graph is only reachable if the model knows it exists, so advertise
+        # it here rather than waiting to be asked.
+        graph_section = format_graph_summary(cwd)
+        if graph_section:
+            sections.append(graph_section)
 
         if latest_user_prompt:
             relevant = select_relevant_memories(

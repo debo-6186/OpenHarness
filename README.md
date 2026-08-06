@@ -524,6 +524,25 @@ Every tool has:
 - **Permission integration** — checked before every execution
 - **Hook support** — PreToolUse/PostToolUse lifecycle events
 
+### 🕸️ Knowledge Graph Memory
+
+Alongside the flat `MEMORY.md` store, OpenHarness can maintain a **structured knowledge graph**
+that fills itself from agent activity — no model calls, no tokens.
+
+A `post_tool_use` hook extracts entities (files, functions, errors, decisions) and the
+relations between them into a JSON store in the project memory directory. Querying it surfaces
+connections nobody wrote down, such as which files are implicated whenever a given test fails.
+
+```bash
+/kg init                # register the capture hook, then restart the session
+/kg stats               # nodes, edges, most-observed entities
+/kg AssertionError      # who raises it, and what usually changed first
+```
+
+The model reaches the same data through the `kg_query` tool. Extraction is rule-based and
+deterministic; capture can never block or fail a turn. See
+[docs/knowledge-graph.md](docs/knowledge-graph.md).
+
 ### 📚 Skills System
 
 Skills are **on-demand knowledge** — loaded only when the model needs them:
