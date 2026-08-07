@@ -260,6 +260,128 @@ Tests redirect storage with `OPENHARNESS_DATA_DIR`, so none touch a real memory 
 
 ---
 
+## Testing rationale
+
+The distribution above is deliberate, not incidental. Each layer exists because a *different*
+kind of failure is possible there, and the effort is weighted toward the failures that are
+silent, permanent, or user-visible.
+
+### `test_extract.py` (29) — the only gatekeeper
+
+Extraction is the sole place that decides what enters the graph. Every other module faithfully
+processes whatever it is handed. That asymmetry matters: a **missed** entity is recovered on
+the next tool call, but a **junk** entity persists forever and dilutes the ranking of every
+future query. Precision is worth far more than recall here.
+
+So roughly half this file tests *rejection*, not extraction:
+
+- `test_nonexistent_paths_are_rejected` — prose like "see `docs/imaginary/thing.py`" must not
+  become a node. This is the single highest-value rule in the module, and this is its test.
+- `test_vendored_paths_are_rejected`, `test_unknown_extensions_are_rejected`,
+  `test_paths_outside_cwd_are_rejected`, `test_directories_are_rejected` — the deny-list.
+- `test_raised_edges_only_on_failure` — reading an `except ValueError:` clause in source must
+  not be recorded as a failure. An earlier draft got this wrong; the test encodes the fix.
+- `test_generic_function_names_are_dropped`, `test_generic_exception_names_are_stoplisted` —
+  `get`, `run`, bare `Exception` carry no project-specific information.
+- `test_malformed_payloads_are_survivable` — extraction is fed by a hook, so it must tolerate
+  a payload shape it did not expect.
+
+Because `extract_entities` is a pure function, these are table-driven and run in ~70 ms. That
+speed is what makes it reasonable to keep adding rejection cases as new false positives turn
+up in real use.
+
+### `test_store.py` (19) — where data gets silently corrupted
+
+The store is the only layer that can *destroy* data. Two of its failure modes are both
+catastrophic and invisible in normal use:
+
+- **Lost updates.** Merge is a read-modify-write on a shared file, and several capture
+  subprocesses can run at once. `test_ingest_event_is_safe_under_concurrency` fires 24
+  concurrent ingests and asserts all 24 survive. It is the only test in the suite that fails
+  if the file lock is removed — and without it a missing lock would look like "the graph is
+  just a bit sparse".
+- **Duplicate nodes from bad keying.** `count` and `weight` *are* the ranking signal, so a
+  duplicate does not merely waste space, it silently halves a score and reorders every query.
+  `test_merge_bumps_count_rather_than_duplicating` and
+  `test_co_occurrence_is_symmetric_and_deduplicated` pin this down; the latter proves `A↔B`
+  and `B↔A` land on one edge rather than splitting weight across two.
+
+The recovery tests exist because `load_graph` runs during **system-prompt construction**. A
+raised exception there breaks session start, so `test_corrupt_graph_loads_empty`,
+`test_unknown_schema_version_is_discarded` and `test_malformed_records_are_skipped_not_fatal`
+prove a damaged store degrades to a smaller or empty graph instead.
+
+`test_graph_path_matches_memory_dir` guards a deliberate piece of duplication: the store
+re-derives the memory directory rather than importing `memory.paths`, for import speed. The
+test fails the moment the two definitions drift, which is the only thing making that
+optimisation safe to keep.
+
+### `test_query.py` (17) — usefulness, not safety
+
+Query is pure and read-only, so nothing here can corrupt anything. These tests are about
+whether the output is *good enough to be worth reading*:
+
+- `test_resolve_by_substring_prefers_most_observed` — typing `loader.py` must find
+  `src/openharness/hooks/loader.py`. If it does not, nobody uses the feature twice.
+- `test_query_ranks_by_weight` — ranking is the difference between an answer and a dump.
+- `test_second_hop_surfaces_indirect_relations` — **this test encodes the entire value
+  proposition.** It asserts that `AssertionError` reaches `loader.py` at two hops, a link no
+  single event recorded. If this regresses, the module still works and still says nothing
+  interesting.
+- `test_format_empty_graph_points_at_init` — the first-run experience. A new user querying an
+  empty graph should be told to run `/kg init`, not shown a blank or a traceback.
+
+### `test_capture.py` (7) — one job: never break a turn
+
+Capture runs after *every* tool call. If it can raise, it can break the agent loop. So every
+test here is a failure mode asserting `main()` still returns 0: missing env var, malformed
+JSON, a non-object payload, and a monkeypatched exception from deep inside ingest.
+
+`test_module_runs_as_subprocess` is the one that earns its keep. The others call `main()`
+in-process, which would not catch a module that cannot actually be executed as
+`python -m openharness.kg.capture` — exactly how the hook invokes it.
+
+### `test_command.py` (11) — because `/kg init` writes the user's config
+
+Most `/kg` subcommands are read-only. `init` is not: it edits `settings.json`. Two tests carry
+almost all the weight — `test_init_is_idempotent` and `test_init_preserves_existing_hooks`.
+A bug in either would silently delete hooks the user configured themselves, which they would
+discover much later and struggle to attribute.
+
+`test_reset_requires_confirmation` proves the destructive path is gated behind `--yes`.
+
+### `test_kg_query_tool.py` (7) — contract tests
+
+The tool is a thin adapter over `query.py`, so these assert the contract rather than the
+logic: it is present in the default registry (otherwise the model can never call it), it
+declares `is_read_only` (otherwise a permission prompt fires on a read), its schema bounds
+`depth` and `limit`, and an empty graph is not reported as an error.
+
+### `test_integration.py` (4) — proof the extension point works
+
+Everything above tests modules in isolation against hand-built payloads. That leaves one large
+untested assumption: **that the hook system will actually invoke any of it.**
+
+These tests build a real `HookRegistry` and `HookExecutor`, register a real
+`CommandHookDefinition`, and execute `HookEvent.POST_TOOL_USE`. The subprocess spawns for
+real, the `OPENHARNESS_HOOK_PAYLOAD` contract is exercised for real, and the graph file is
+asserted on disk. If the payload shape in `engine/query.py` ever changes, this is the layer
+that catches it — no unit test would.
+
+`test_full_session_surfaces_indirect_relation` replays the three-event scenario from the docs
+end to end, so the headline behaviour is regression-tested rather than merely demonstrated
+once. `test_hook_failure_never_blocks_a_turn` confirms the failure policy holds through the
+real executor, not just in `main()`.
+
+### What is deliberately not tested
+
+No test makes a model call or touches the network; the module has no code paths that do.
+There are no timing assertions — performance is measured manually (see above) rather than
+asserted, because a wall-clock threshold in CI would be flaky and would fail for reasons
+unrelated to this code.
+
+---
+
 ## Non-goals
 
 No graph database. No embeddings or semantic search. No LLM extraction. No fifth node type.
