@@ -23,6 +23,16 @@ from openharness.kg.types import Edge, ExtractedBatch, Node, node_id
 #: Outputs are truncated before any regex runs, bounding worst-case latency.
 MAX_OUTPUT_CHARS = 20_000
 
+#: An event naming more files than this is *navigation*, not work.
+#:
+#: ``find . -name '*.py' | head -50`` or a broad ``grep`` enumerates the repo; it
+#: says nothing about what the agent is doing. Recording those paths inflated a
+#: real graph to 31 file nodes from 8 events, burying the three files actually
+#: read under entries like ``web/app.js`` and ``core/__init__.py``. Such events
+#: are dropped entirely rather than merely denied edges: a node that no one
+#: touched still pollutes ``/kg stats``, ``/kg list``, and the session summary.
+MAX_MENTIONED_FILES = 5
+
 #: Tools whose events carry no useful entities, or which would make the graph
 #: observe its own reads.
 SKIP_TOOLS: frozenset[str] = frozenset(
@@ -71,6 +81,18 @@ ERROR_STOPLIST: frozenset[str] = frozenset(
 
 #: Tool-input keys that name the file a tool acted on directly.
 DIRECT_PATH_KEYS: tuple[str, ...] = ("file_path", "notebook_path", "path")
+
+#: Tools whose output is *file content* rather than a list of paths.
+#:
+#: A path appearing inside file content is a reference in code or prose — an
+#: import, or a comment like ``# see app/auth.py`` — not a file the agent worked
+#: with. Such paths pass the existence check (they are real files), so nothing
+#: else filters them out, and in real use they polluted the graph with entries
+#: nobody had touched. The file the tool acted on is already captured from
+#: ``tool_input``, so skipping output paths here loses nothing.
+CONTENT_TOOLS: frozenset[str] = frozenset(
+    {"read_file", "write_file", "edit_file", "notebook_edit", "file_read", "file_write", "file_edit"}
+)
 
 _FILE_PATH_RE = re.compile(
     r"""(?:^|[\s"'`(\[<|])                # a boundary, not a path character
@@ -143,9 +165,13 @@ def extract_entities(payload: dict[str, Any], cwd: Path, now: str) -> ExtractedB
     edges: list[Edge] = []
 
     direct_files = _direct_files(tool_input, cwd)
-    mentioned_files = [
-        path for path in _mentioned_files(output, cwd) if path not in direct_files
-    ]
+    mentioned_files = (
+        []
+        if tool_name in CONTENT_TOOLS
+        else [path for path in _mentioned_files(output, cwd) if path not in direct_files]
+    )
+    if len(mentioned_files) > MAX_MENTIONED_FILES:
+        mentioned_files = []
 
     for relative in direct_files:
         nodes.append(
@@ -187,8 +213,13 @@ def extract_entities(payload: dict[str, Any], cwd: Path, now: str) -> ExtractedB
                 Edge(src=node_id("file", define_target), rel="defines", dst=function_id, last_seen=now)
             )
 
+    # An exception name in the output of a *successful* content tool is source
+    # code — a ``raise ValueError(...)`` or an ``except`` clause — not a failure
+    # that happened. Same class of false positive as a path in a comment.
+    errors = [] if (tool_name in CONTENT_TOOLS and not is_error) else _extract_errors(output)
+
     all_files = [*direct_files, *mentioned_files]
-    for name, sample in _extract_errors(output):
+    for name, sample in errors:
         error_node = node_id("error", name)
         nodes.append(
             Node(
@@ -227,7 +258,11 @@ def extract_entities(payload: dict[str, Any], cwd: Path, now: str) -> ExtractedB
             )
         )
 
-    return ExtractedBatch(nodes=tuple(nodes), edges=tuple(edges))
+    return ExtractedBatch(
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        direct_files=tuple(node_id("file", relative) for relative in direct_files),
+    )
 
 
 def _as_text(value: Any) -> str:

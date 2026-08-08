@@ -101,6 +101,52 @@ async def test_query_miss_is_graceful(project: Path):
 
 
 @pytest.mark.asyncio
+async def test_list_all_entities(project: Path):
+    _seed(project)
+    message = await _run(project, "/kg list")
+    assert "src/app.py" in message
+    assert "compute_totals" in message
+
+
+@pytest.mark.asyncio
+async def test_list_filters_by_type(project: Path):
+    """The question that motivated this: 'which error is that one error?'"""
+    ingest_event(
+        project,
+        {
+            "tool_name": "bash",
+            "tool_input": {"command": "pytest"},
+            "tool_output": "E   ValueError: bad input",
+            "tool_is_error": True,
+        },
+    )
+    message = await _run(project, "/kg list error")
+    assert "ValueError" in message
+    assert "bad input" in message, "the sample should be shown"
+    assert "app.py" not in message, "files must be filtered out"
+
+
+@pytest.mark.asyncio
+async def test_list_accepts_plural_type(project: Path):
+    _seed(project)
+    message = await _run(project, "/kg list files")
+    assert "src/app.py" in message
+
+
+@pytest.mark.asyncio
+async def test_list_rejects_unknown_type(project: Path):
+    _seed(project)
+    message = await _run(project, "/kg list bananas")
+    assert "Unknown entity type" in message
+
+
+@pytest.mark.asyncio
+async def test_list_on_empty_graph(project: Path):
+    message = await _run(project, "/kg list")
+    assert "empty" in message
+
+
+@pytest.mark.asyncio
 async def test_stats_on_empty_graph(project: Path):
     message = await _run(project, "/kg stats")
     assert "empty" in message
@@ -124,6 +170,29 @@ async def test_init_registers_the_hook(project: Path):
     capture_hooks = [hook for hook in hooks if "openharness.kg.capture" in getattr(hook, "command", "")]
     assert len(capture_hooks) == 1
     assert capture_hooks[0].block_on_failure is False
+
+
+@pytest.mark.asyncio
+async def test_init_pins_an_absolute_interpreter(project: Path):
+    """A bare ``python`` is not resolvable in every shell.
+
+    Hooks run in a fresh shell whose PATH may lack ``python`` entirely (macOS
+    ships only ``python3``). Because capture is deliberately non-blocking, that
+    failure is silent — the graph simply never fills — so the command must name
+    the interpreter by absolute path.
+    """
+    import shlex
+    import sys
+
+    await _run(project, "/kg init")
+
+    hooks = load_settings().hooks[HookEvent.POST_TOOL_USE.value]
+    command = next(h.command for h in hooks if "openharness.kg.capture" in h.command)
+    executable = shlex.split(command)[0]
+
+    assert Path(executable).is_absolute(), f"interpreter must be absolute, got {executable!r}"
+    assert Path(executable).exists(), f"interpreter does not exist: {executable!r}"
+    assert executable == sys.executable
 
 
 @pytest.mark.asyncio

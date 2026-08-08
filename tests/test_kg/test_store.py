@@ -10,6 +10,7 @@ import pytest
 
 from openharness.kg.store import (
     MAX_ATTR_LIST,
+    MAX_CO_OCCURRENCE_FILES,
     RECENT_FILES_WINDOW,
     graph_path,
     ingest_event,
@@ -172,25 +173,205 @@ def test_edges_with_missing_endpoints_are_dropped():
 def test_co_occurrence_is_symmetric_and_deduplicated():
     """A↔B observed in either order must land on one edge, not two."""
     graph = Graph()
-    merge_batch(graph, ExtractedBatch(nodes=(_node("file:a.py"),)), NOW)
-    merge_batch(graph, ExtractedBatch(nodes=(_node("file:b.py"),)), NOW)
-    merge_batch(graph, ExtractedBatch(nodes=(_node("file:a.py"),)), LATER)
+    for identifier, when in (("file:a.py", NOW), ("file:b.py", NOW), ("file:a.py", LATER)):
+        merge_batch(
+            graph,
+            ExtractedBatch(nodes=(_node(identifier),), direct_files=(identifier,)),
+            when,
+        )
 
     co_edges = [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"]
     assert len(co_edges) == 1
     assert co_edges[0].weight == 2
 
 
+def test_bulk_listing_creates_no_relations():
+    """Regression: a wide listing must not link everything to everything.
+
+    Observed in real use — one ``bash`` call printed 30 filenames and generated
+    435 co-occurrence edges, producing a near-complete graph in which the
+    relation carried no information at all.
+    """
+    graph = Graph()
+    mentioned = tuple(_node(f"file:m{index}.py") for index in range(30))
+    merge_batch(graph, ExtractedBatch(nodes=mentioned, direct_files=()), NOW)
+
+    assert len(graph.nodes) == 30, "mentions should still become nodes"
+    assert graph.edges == {}, "a bulk listing must not create edges"
+    assert graph.recent_files == [], "a bulk listing must not enter the working set"
+
+
+def test_narrow_mentions_still_count_as_a_working_set():
+    """A test run naming the file that failed is signal, not noise.
+
+    This is the case that makes the feature valuable, so mentions must survive
+    when the event is narrow.
+    """
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:src/app.py"),), direct_files=("file:src/app.py",)),
+        NOW,
+    )
+    # A failing test run: the test file appears only in the output.
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:tests/test_app.py"),), direct_files=()),
+        LATER,
+    )
+    co_edges = [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"]
+    assert len(co_edges) == 1
+    assert {co_edges[0].src, co_edges[0].dst} == {"file:src/app.py", "file:tests/test_app.py"}
+
+
+def test_mentions_never_enter_the_working_set():
+    """Regression: an incidental grep hit must not join the persistent window.
+
+    Observed in real use — a grep for "chunk" matched ``app/auth.py``, which then
+    entered ``recent_files`` and linked to every file touched for the rest of the
+    session, turning a 6-node graph into a complete one with 15 edges.
+    """
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(
+            nodes=(_node("file:app/auth.py"), _node("file:scripts/build.py")),
+            direct_files=(),
+        ),
+        NOW,
+    )
+    assert graph.recent_files == []
+
+    # Files opened afterwards must not become "related" to those grep hits.
+    for identifier in ("file:core/rag.py", "file:core/config.py"):
+        merge_batch(
+            graph,
+            ExtractedBatch(nodes=(_node(identifier),), direct_files=(identifier,)),
+            LATER,
+        )
+
+    partners = {
+        (edge.src if edge.dst == "file:app/auth.py" else edge.dst)
+        for edge in graph.edges.values()
+        if "file:app/auth.py" in (edge.src, edge.dst)
+    }
+    assert partners == set(), "an incidental grep hit must relate to nothing"
+
+
+def test_mentions_do_not_relate_to_each_other():
+    """Two unrelated files matching one grep are not thereby related."""
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(
+            nodes=(_node("file:a.py"), _node("file:b.py"), _node("file:c.py")),
+            direct_files=(),
+        ),
+        NOW,
+    )
+    assert len(graph.nodes) == 3, "mentions should still be recorded as nodes"
+    assert graph.edges == {}
+
+
+def test_mentions_relate_to_the_file_being_worked_on():
+    """A file named while reading another *is* related to it."""
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(
+            nodes=(_node("file:core/rag.py"), _node("file:core/store.py")),
+            direct_files=("file:core/rag.py",),
+        ),
+        NOW,
+    )
+    co_edges = [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"]
+    assert len(co_edges) == 1
+    assert {co_edges[0].src, co_edges[0].dst} == {"file:core/rag.py", "file:core/store.py"}
+
+
+def test_direct_files_survive_a_wide_event():
+    """Above the cap, only what was acted on directly is trusted."""
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:anchor.py"),), direct_files=("file:anchor.py",)),
+        NOW,
+    )
+    nodes = (_node("file:edited.py"),) + tuple(
+        _node(f"file:listed{index}.py") for index in range(MAX_CO_OCCURRENCE_FILES + 2)
+    )
+    merge_batch(graph, ExtractedBatch(nodes=nodes, direct_files=("file:edited.py",)), LATER)
+
+    partners = {
+        (edge.src if edge.dst == "file:edited.py" else edge.dst)
+        for edge in graph.edges.values()
+        if edge.rel == "co_occurs_with"
+    }
+    assert partners == {"file:anchor.py"}, "listed files must not become partners"
+
+
+def test_direct_files_still_co_occur():
+    graph = Graph()
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:a.py"),), direct_files=("file:a.py",)),
+        NOW,
+    )
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:b.py"),), direct_files=("file:b.py",)),
+        LATER,
+    )
+    co_edges = [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"]
+    assert len(co_edges) == 1
+    assert {co_edges[0].src, co_edges[0].dst} == {"file:a.py", "file:b.py"}
+
+
+def test_wide_events_skip_co_occurrence():
+    """Backstop: even directly-touched files are dropped past the cap."""
+    graph = Graph()
+    count = MAX_CO_OCCURRENCE_FILES + 1
+    nodes = tuple(_node(f"file:w{index}.py") for index in range(count))
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=nodes, direct_files=tuple(node.id for node in nodes)),
+        NOW,
+    )
+    assert len(graph.nodes) == count
+    assert [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"] == []
+
+
+def test_narrow_events_still_link_within_the_event():
+    graph = Graph()
+    nodes = tuple(_node(f"file:n{index}.py") for index in range(3))
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=nodes, direct_files=tuple(node.id for node in nodes)),
+        NOW,
+    )
+    co_edges = [edge for edge in graph.edges.values() if edge.rel == "co_occurs_with"]
+    assert len(co_edges) == 3  # 3 files -> 3 pairs
+
+
 def test_recent_files_window_is_bounded():
     graph = Graph()
     for index in range(RECENT_FILES_WINDOW + 6):
-        merge_batch(graph, ExtractedBatch(nodes=(_node(f"file:f{index}.py"),)), NOW)
+        identifier = f"file:f{index}.py"
+        merge_batch(
+            graph,
+            ExtractedBatch(nodes=(_node(identifier),), direct_files=(identifier,)),
+            NOW,
+        )
     assert len(graph.recent_files) == RECENT_FILES_WINDOW
 
 
 def test_decisions_link_to_recent_files():
     graph = Graph()
-    merge_batch(graph, ExtractedBatch(nodes=(_node("file:a.py"),)), NOW)
+    merge_batch(
+        graph,
+        ExtractedBatch(nodes=(_node("file:a.py"),), direct_files=("file:a.py",)),
+        NOW,
+    )
     merge_batch(graph, ExtractedBatch(nodes=(_node("decision:ship-it", "decision"),)), LATER)
     relates = [edge for edge in graph.edges.values() if edge.rel == "relates_to"]
     assert len(relates) == 1

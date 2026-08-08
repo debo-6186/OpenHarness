@@ -15,10 +15,12 @@ Extraction is rule-based — regexes and a dict merge. **No model calls, no toke
 ## Quick start
 
 ```bash
-/kg init            # register the capture hook in settings.json
-                    # restart the session, then use the agent normally
-/kg stats           # confirm it is filling
-/kg loader.py       # query an entity
+/kg init             # register the capture hook in settings.json
+                     # restart the session, then use the agent normally
+/kg stats            # confirm it is filling
+/kg list             # every stored entity, most-observed first
+/kg list error       # just the errors, with their sample lines
+/kg loader.py        # query one entity and its neighbours
 ```
 
 The model reaches the same data through the `kg_query` tool. It is told the graph exists via
@@ -161,11 +163,11 @@ Design notes:
 | Source | Produces |
 |---|---|
 | `tool_input.file_path` / `.path` / `.notebook_path` | `file` node, with the tool recorded in `attrs.tools` |
-| Paths matched in `tool_output` | `file` nodes, recorded in `attrs.mentions` |
+| Paths in `tool_output` of a **narrow** search/listing call | `file` nodes, recorded in `attrs.mentions` |
 | `def` / `class` / `function` / `fn` / `func` in output | `function` nodes + `defines` edges |
 | Pytest `E   XError`, tracebacks, `error TS1234`, `error[E0433]` | `error` nodes with a sample line |
 | `tool_is_error` **and** files present | `raised` edges |
-| Files across the recent-file window | `co_occurs_with` edges |
+| Files in a *narrow* event, plus the recent-file window | `co_occurs_with` edges |
 | `todo_write` with `checked: true`; `git commit -m` subjects | `decision` nodes |
 
 `exit_plan_mode` and `enter_plan_mode` take no arguments in this codebase, so neither can
@@ -182,10 +184,72 @@ A graph full of junk is worse than no graph, so candidates are rejected when the
   "see `foo/bar.py`" from ever becoming a node
 - a generic function name (`get`, `run`, `main`, …), a dunder, or under three characters
 - bare `Exception` / `BaseException`
+- **a path inside file *content*** — see below
 
 `raised` edges are drawn **only when the tool actually failed**, so reading an
 `except ValueError:` clause is not mistaken for a failure. Output is truncated to 20 000
 characters before any regex runs, which bounds worst-case latency.
+
+### Where a path appeared decides whether it counts
+
+Two rules, both learned from false positives in real use.
+
+**1. Content is not a file listing.** Output paths are extracted only from **search and
+listing** tools (`grep`, `glob`, `bash`). For content-bearing tools — `read_file`,
+`write_file`, `edit_file`, `notebook_edit`, listed in `extract.CONTENT_TOOLS` — output paths
+are ignored entirely. The same rule drops exception names from *successful* content tools: a
+`raise ValueError(...)` in source is code, not a failure that happened.
+
+**2. Navigation is not work.** Any event naming more than `MAX_MENTIONED_FILES` (5) files
+records none of them. `find . -name '*.py' | head -50` enumerates the repo; it says nothing
+about the task. In real use it produced **31 file nodes from 8 events**, burying the three
+files actually read under entries like `web/app.js`. That session now yields 3 file nodes.
+
+Note this drops the *nodes*, not merely their edges — a node nobody touched still pollutes
+`/kg stats`, `/kg list`, and the session-start summary the model reads.
+
+A path inside file content is a reference in code or prose, not a file the agent worked with.
+The example that motivated rule 1: reading `core/config.py` created a node for `app/auth.py`,
+purely because of the comment
+
+```python
+# invalidate every open session (see app/auth.py); generated on first login.
+```
+
+`app/auth.py` is a real file, so the existence check cannot reject it — the disqualifying fact
+is *where* the path appeared. The file a content tool acted on is already captured from
+`tool_input`, so nothing is lost.
+
+This does not affect failing-test output: `bash` is a search-class tool, so
+`tests/test_x.py::test_y FAILED` still yields both the file node and the `raised` edge.
+
+### How co-occurrence is gated
+
+`co_occurs_with` is the one relation that can explode combinatorially, so direct files and
+mentions are treated asymmetrically — see `store._partition_files` and
+`store._link_co_occurrences`:
+
+| | Links to | Enters `recent_files`? |
+|---|---|---|
+| **Direct** (`tool_input.file_path`) | other direct files, and the recent-file window | yes |
+| **Mention** (matched in output) | the working set only — *never* other mentions | **no** |
+| **Mention in a wide event** (> `MAX_CO_OCCURRENCE_FILES`, default 5) | nothing | no |
+
+The asymmetry is the whole point. A file named in output is interesting insofar as it relates
+to *what you were doing when it appeared*. Two unrelated grep hits are not related to each
+other, and an incidental hit must not join the persistent working set.
+
+Both halves of this were learned from real use, not theory:
+
+- A single `bash` listing named 30 files and generated **435 edges**, producing a graph with
+  446 of a possible 465 — very nearly complete, and therefore meaningless.
+- After capping event width, a subsequent session still went complete (6 nodes, 15 edges)
+  because mentions were still entering `recent_files`. One grep hit on `app/auth.py` then
+  linked to everything touched for the rest of the session. That session now yields **3
+  edges** — exactly the three files actually read.
+
+Mentions still become nodes throughout. A file that keeps turning up in searches is worth
+recording; it just does not get to claim relationships.
 
 ---
 
@@ -243,15 +307,15 @@ whose version it does not recognise, so old stores are dropped rather than misre
 ## Tests
 
 ```bash
-pytest tests/test_kg tests/test_tools/test_kg_query_tool.py -q     # 94 tests
+pytest tests/test_kg tests/test_tools/test_kg_query_tool.py -q     # 118 tests
 ```
 
 | File | Tests | Focus |
 |---|---|---|
-| `test_extract.py` | 29 | Rejection cases, per-language definitions, error formats, truncation, malformed payloads |
-| `test_store.py` | 19 | Merge semantics, corrupt-file recovery, symmetric dedup, prune order, 24-way concurrent ingest |
+| `test_extract.py` | 38 | Rejection cases, per-language definitions, error formats, truncation, malformed payloads |
+| `test_store.py` | 28 | Merge semantics, corrupt-file recovery, symmetric dedup, co-occurrence gating, prune order, 24-way concurrent ingest |
 | `test_query.py` | 17 | Resolution ladder, ranking, second hop, empty-graph rendering |
-| `test_command.py` | 11 | `/kg` subcommands, including hook registration idempotence |
+| `test_command.py` | 17 | `/kg` subcommands, including hook registration idempotence |
 | `test_capture.py` | 7 | Every failure mode still exits 0 |
 | `test_kg_query_tool.py` | 7 | Registration, read-only flag, schema, metadata |
 | `test_integration.py` | 4 | End to end through the real `HookExecutor` |

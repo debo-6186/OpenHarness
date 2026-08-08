@@ -40,6 +40,11 @@ MAX_EDGES = 20_000
 #: How many recently-seen files participate in co-occurrence linking.
 RECENT_FILES_WINDOW = 10
 
+#: Backstop for co-occurrence. An event touching more files than this is a bulk
+#: operation rather than a working set, and linking its files pairwise would add
+#: O(n^2) meaningless edges. Such events still contribute nodes, just no relations.
+MAX_CO_OCCURRENCE_FILES = 5
+
 #: Cap on list-valued node attributes such as ``defined_in``.
 MAX_ATTR_LIST = 10
 
@@ -138,11 +143,14 @@ def merge_batch(graph: Graph, batch: ExtractedBatch, now: str) -> Graph:
             continue
         _merge_edge(graph, edge, now)
 
-    batch_files = [node.id for node in batch.nodes if node.type == "file"]
+    direct, mentions = _partition_files(graph, batch)
     batch_decisions = [node.id for node in batch.nodes if node.type == "decision"]
-    _link_co_occurrences(graph, batch_files, now)
-    _link_decisions(graph, batch_decisions, batch_files, now)
-    _update_recent_files(graph, batch_files)
+    _link_co_occurrences(graph, direct, mentions, now)
+    _link_decisions(graph, batch_decisions, direct, now)
+    # Only files the agent acted on persist as the working set. Letting mentions
+    # in makes the window a clique: an incidental grep hit would otherwise link
+    # to everything touched for the rest of the session.
+    _update_recent_files(graph, direct)
     return graph
 
 
@@ -258,27 +266,69 @@ def _merge_attrs(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str
     return merged
 
 
-def _link_co_occurrences(graph: Graph, batch_files: list[str], now: str) -> None:
-    """Connect this event's files to each other and to the recent-file window.
+def _partition_files(graph: Graph, batch: ExtractedBatch) -> tuple[list[str], list[str]]:
+    """Split an event's files into what was acted on versus merely named.
 
-    Files touched inside a single event are rare; the useful signal is files
-    touched close together *across* events, which is what the ring buffer gives.
+    A wide event — ``ls``, a broad ``grep``, a full test listing — names files
+    the agent never worked on, so its mentions are dropped outright. Linking
+    those is what produced a near-complete graph in real use: one listing of 30
+    files created 435 edges and left co-occurrence carrying no information.
     """
-    if not batch_files:
+    direct = [item for item in batch.direct_files if item in graph.nodes]
+    known = set(direct)
+    mentions = [
+        node.id
+        for node in batch.nodes
+        if node.type == "file" and node.id not in known and node.id in graph.nodes
+    ]
+    if len(mentions) > MAX_CO_OCCURRENCE_FILES:
+        mentions = []
+    return direct, mentions
+
+
+def _link_co_occurrences(
+    graph: Graph,
+    direct: list[str],
+    mentions: list[str],
+    now: str,
+) -> None:
+    """Connect the working set to itself, and to files named alongside it.
+
+    Two rules, and the asymmetry between them is the whole point:
+
+    - **Direct files** — what the agent opened or edited — link to each other and
+      to the recent-file window. These are the real working-set relationships.
+    - **Mentions** link *only* to the working set, never to each other. A file
+      named in output is interesting insofar as it relates to what you were doing
+      when it appeared. Linking mentions to each other means two unrelated grep
+      hits become "related", which is how the relation lost its meaning.
+
+    Files touched inside one event are rare; the useful signal is files touched
+    close together *across* events, which the recent-file window supplies.
+    """
+    window = [item for item in graph.recent_files if item in graph.nodes]
+
+    if direct and len(direct) <= MAX_CO_OCCURRENCE_FILES:
+        for index, source in enumerate(direct):
+            for target in (*direct[index + 1 :], *window):
+                _add_co_occurrence(graph, source, target, now)
+
+    anchors = [*direct, *window]
+    for source in mentions:
+        for target in anchors:
+            _add_co_occurrence(graph, source, target, now)
+
+
+def _add_co_occurrence(graph: Graph, source: str, target: str, now: str) -> None:
+    if source == target or target not in graph.nodes or source not in graph.nodes:
         return
-    partners = [item for item in graph.recent_files if item in graph.nodes]
-    for index, source in enumerate(batch_files):
-        targets = [*batch_files[index + 1 :], *partners]
-        for target in targets:
-            if target == source or target not in graph.nodes:
-                continue
-            _merge_edge(graph, Edge(src=source, rel="co_occurs_with", dst=target, last_seen=now), now)
+    _merge_edge(graph, Edge(src=source, rel="co_occurs_with", dst=target, last_seen=now), now)
 
 
 def _link_decisions(
     graph: Graph,
     batch_decisions: list[str],
-    batch_files: list[str],
+    working_set: list[str],
     now: str,
 ) -> None:
     """Attach a decision to whatever the agent was working on around it.
@@ -288,15 +338,16 @@ def _link_decisions(
     """
     if not batch_decisions:
         return
-    context = [*batch_files, *graph.recent_files]
+    context = [*working_set, *graph.recent_files]
     targets = list(dict.fromkeys(item for item in context if item in graph.nodes))
     for decision in batch_decisions:
         for target in targets[:RECENT_FILES_WINDOW]:
             _merge_edge(graph, Edge(src=decision, rel="relates_to", dst=target, last_seen=now), now)
 
 
-def _update_recent_files(graph: Graph, batch_files: list[str]) -> None:
-    if not batch_files:
+def _update_recent_files(graph: Graph, working_set: list[str]) -> None:
+    """Track the files the agent is actually working on, not ones it merely saw."""
+    if not working_set:
         return
-    window = [*batch_files, *graph.recent_files]
+    window = [*working_set, *graph.recent_files]
     graph.recent_files = list(dict.fromkeys(window))[:RECENT_FILES_WINDOW]

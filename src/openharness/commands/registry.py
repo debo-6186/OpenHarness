@@ -6,8 +6,10 @@ import importlib.metadata
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -2554,6 +2556,8 @@ def create_default_command_registry(
         rest = tokens[1].strip() if len(tokens) == 2 else ""
         if action == "stats":
             return _handle_kg_stats(cwd)
+        if action == "list":
+            return _handle_kg_list(cwd, rest)
         if action == "init":
             return _handle_kg_init()
         if action == "prune":
@@ -2769,7 +2773,7 @@ def _handle_kg_usage(cwd: Path) -> CommandResult:
         message=(
             f"Knowledge graph: {state}\n"
             f"Location: {path}\n"
-            "Commands: /kg ENTITY, /kg stats, /kg init, /kg prune, /kg reset --yes"
+            "Commands: /kg ENTITY, /kg list [TYPE], /kg stats, /kg init, /kg prune, /kg reset --yes"
         )
     )
 
@@ -2822,16 +2826,62 @@ def _handle_kg_stats(cwd: Path) -> CommandResult:
     return CommandResult(message="\n".join(lines))
 
 
+def _handle_kg_list(cwd: Path, args: str) -> CommandResult:
+    """List stored entities, optionally filtered by type.
+
+    ``/kg stats`` reports that a type exists but gives no way to drill in, which
+    leaves questions like "which error is that one error?" unanswerable in-tool.
+    """
+    from openharness.kg import load_graph
+    from openharness.kg.types import NODE_TYPES
+
+    graph = load_graph(cwd)
+    if graph.is_empty:
+        return CommandResult(message="Knowledge graph is empty. Run /kg init to enable capture.")
+
+    tokens = args.split()
+    wanted = tokens[0].rstrip("s").lower() if tokens else ""
+    if wanted and wanted not in NODE_TYPES:
+        return CommandResult(
+            message=f"Unknown entity type '{tokens[0]}'. Choose from: {', '.join(NODE_TYPES)}"
+        )
+
+    limit = 40
+    for token in tokens[1:]:
+        if token.isdigit():
+            limit = max(1, min(500, int(token)))
+
+    nodes = [node for node in graph.nodes.values() if not wanted or node.type == wanted]
+    if not nodes:
+        return CommandResult(message=f"No entities of type '{wanted}' in the graph.")
+    nodes.sort(key=lambda node: (node.count, node.last_seen), reverse=True)
+
+    heading = f"{len(nodes)} {wanted or 'total'} entit{'y' if len(nodes) == 1 else 'ies'}"
+    lines = [heading + (f" (showing {min(limit, len(nodes))})" if len(nodes) > limit else "")]
+    for node in nodes[:limit]:
+        detail = ""
+        sample = node.attrs.get("sample")
+        if isinstance(sample, str) and sample.strip():
+            detail = f"  — {sample.strip()[:70]}"
+        prefix = "" if wanted else f"{node.type:<9}"
+        lines.append(f"  {node.count:>4}x  {prefix}{node.label}{detail}")
+    return CommandResult(message="\n".join(lines))
+
+
 def _handle_kg_init() -> CommandResult:
     """Register the capture hook in settings.json, preserving existing hooks."""
     from openharness.hooks.events import HookEvent
     from openharness.hooks.schemas import CommandHookDefinition
 
-    command = "python -m openharness.kg.capture"
+    # Pin the running interpreter rather than a bare ``python``. Hooks execute in
+    # a fresh shell whose PATH may not resolve ``python`` at all (macOS ships only
+    # ``python3``), and because capture is deliberately non-blocking that failure
+    # would be silent: the graph would simply never fill.
+    command = f"{shlex.quote(sys.executable)} -m openharness.kg.capture"
     settings = load_settings()
     event = HookEvent.POST_TOOL_USE.value
     existing = list(settings.hooks.get(event, []))
-    if any(getattr(hook, "command", None) == command for hook in existing):
+    if any("openharness.kg.capture" in (getattr(hook, "command", "") or "") for hook in existing):
         return CommandResult(message="Knowledge graph capture hook is already configured.")
 
     existing.append(
