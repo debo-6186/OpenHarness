@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from openharness.kg.extract import (
+    MAX_MENTIONED_FILES,
     MAX_OUTPUT_CHARS,
     extract_entities,
     normalize_path,
@@ -50,6 +51,169 @@ def test_direct_file_from_tool_input(tmp_path: Path):
     assert _ids(batch, "file") == {"file:src/app.py"}
     node = next(node for node in batch.nodes if node.type == "file")
     assert node.attrs["tools"] == {"file_read": 1}
+
+
+def test_paths_inside_file_content_are_ignored(tmp_path: Path):
+    """Regression: a comment referencing a real file must not create a node.
+
+    Observed in real use — reading ``core/config.py`` created a node for
+    ``app/auth.py`` because of the line::
+
+        # invalidate every open session (see app/auth.py)
+
+    The path is real, so the existence check cannot reject it. What disqualifies
+    it is that ``read_file`` output is *content*, where a path is a reference in
+    code or prose rather than a file the agent worked with.
+    """
+    _make(tmp_path, "core/config.py")
+    _make(tmp_path, "app/auth.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="read_file",
+            tool_input={"file_path": "core/config.py"},
+            tool_output="# invalidate every open session (see app/auth.py)\ndef load_config():\n    pass\n",
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert _ids(batch, "file") == {"file:core/config.py"}
+    assert "function:load_config" in _ids(batch, "function"), "definitions still extract"
+
+
+def test_bulk_listing_records_no_files(tmp_path: Path):
+    """Regression: ``find``-style navigation must not populate the graph.
+
+    Observed in real use — ``find . -name '*.py' | head -50`` produced 31 file
+    nodes from an 8-event session, burying the three files actually read under
+    entries like ``web/app.js`` that had nothing to do with the task.
+    """
+    listing = []
+    for index in range(MAX_MENTIONED_FILES + 3):
+        listing.append(_make(tmp_path, f"pkg/mod{index}.py").as_posix())
+    batch = extract_entities(
+        _payload(
+            tool_name="bash",
+            tool_input={"command": "find . -name '*.py'"},
+            tool_output="\n".join(f"pkg/mod{i}.py" for i in range(MAX_MENTIONED_FILES + 3)),
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert _ids(batch, "file") == set(), "a listing records nothing"
+
+
+def test_narrow_search_still_records_files(tmp_path: Path):
+    """A focused search is still evidence about the task."""
+    _make(tmp_path, "core/rag.py")
+    _make(tmp_path, "core/store.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="grep",
+            tool_input={"pattern": "chunk"},
+            tool_output="core/rag.py:1: chunk\ncore/store.py:2: chunk",
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert _ids(batch, "file") == {"file:core/rag.py", "file:core/store.py"}
+
+
+def test_exception_names_in_source_are_not_failures(tmp_path: Path):
+    """Reading code containing ``raise ValueError`` records no error."""
+    _make(tmp_path, "core/config.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="read_file",
+            tool_input={"file_path": "core/config.py"},
+            tool_output="def load():\n    raise ValueError('bad config')\n",
+            tool_is_error=False,
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert _ids(batch, "error") == set()
+
+
+def test_content_tool_failures_still_record_errors(tmp_path: Path):
+    """A read that genuinely fails is still a failure."""
+    batch = extract_entities(
+        _payload(
+            tool_name="read_file",
+            tool_input={"file_path": "missing.py"},
+            tool_output="FileNotFoundError: no such file",
+            tool_is_error=True,
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert "error:FileNotFoundError" in _ids(batch, "error")
+
+
+def test_search_output_paths_are_still_extracted(tmp_path: Path):
+    """Search and listing output enumerates real paths, so they must survive."""
+    _make(tmp_path, "core/rag.py")
+    batch = extract_entities(
+        _payload(tool_name="grep", tool_input={"pattern": "chunk"}, tool_output="core/rag.py:12: chunk"),
+        tmp_path,
+        NOW,
+    )
+    assert _ids(batch, "file") == {"file:core/rag.py"}
+
+
+def test_failing_test_output_still_names_the_test_file(tmp_path: Path):
+    """The most valuable link in the graph must survive the content-tool rule."""
+    _make(tmp_path, "tests/test_thing.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="bash",
+            tool_input={"command": "pytest"},
+            tool_output="tests/test_thing.py::test_x FAILED\nE   AssertionError: nope",
+            tool_is_error=True,
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert "file:tests/test_thing.py" in _ids(batch, "file")
+    assert "error:AssertionError" in _ids(batch, "error")
+
+
+def test_direct_files_are_separated_from_mentions(tmp_path: Path):
+    """Only acted-on files may drive relations; mentions are nodes only.
+
+    A ``bash`` listing names many files the agent never touched. Treating those
+    as a working set produced a near-complete graph in real use.
+    """
+    _make(tmp_path, "src/app.py")
+    _make(tmp_path, "src/other.py")
+    _make(tmp_path, "src/third.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="bash",
+            tool_input={"command": "ls src/"},
+            tool_output="src/app.py\nsrc/other.py\nsrc/third.py\n",
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert len(_ids(batch, "file")) == 3, "all three should still become nodes"
+    assert batch.direct_files == (), "a listing touches nothing directly"
+
+
+def test_direct_files_are_reported_for_acted_on_paths(tmp_path: Path):
+    """A search naming other files records them, but only the target is direct."""
+    _make(tmp_path, "src/app.py")
+    _make(tmp_path, "src/seen.py")
+    batch = extract_entities(
+        _payload(
+            tool_name="grep",
+            tool_input={"path": "src/app.py", "pattern": "x"},
+            tool_output="src/seen.py:3: x\n",
+        ),
+        tmp_path,
+        NOW,
+    )
+    assert batch.direct_files == ("file:src/app.py",)
+    assert "file:src/seen.py" in _ids(batch, "file")
 
 
 def test_absolute_input_path_is_relativized(tmp_path: Path):
@@ -168,12 +332,18 @@ def test_typescript_and_rust_error_codes(tmp_path: Path):
 
 
 def test_raised_edges_only_on_failure(tmp_path: Path):
-    """A successful run mentioning an exception name must not claim a failure."""
+    """A *successful* run naming an exception must not claim a failure occurred.
+
+    Uses a search-class tool: for content tools the exception name is discarded
+    outright (see ``test_exception_names_in_source_are_not_failures``), so this
+    rule is only observable where the name survives extraction.
+    """
     _make(tmp_path, "src/app.py")
     batch = extract_entities(
         _payload(
-            tool_input={"file_path": "src/app.py"},
-            tool_output="try:\n    ...\nexcept ValueError:\n    pass\n",
+            tool_name="grep",
+            tool_input={"pattern": "ValueError"},
+            tool_output="src/app.py:12:    raise ValueError('nope')\n",
             tool_is_error=False,
         ),
         tmp_path,

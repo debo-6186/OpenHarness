@@ -472,7 +472,7 @@ All extraction lives in `kg/extract.py` as **pure functions over the payload dic
 | `tool_output` | `\b([A-Z][A-Za-z0-9_]*(?:Error\|Exception\|Failure))\b` | `error:` nodes |
 | `tool_output` | pytest `^E\s+(\w+(?:Error\|Exception))`; tsc/rustc `error(?:\[E\d+\])?:` | `error:` nodes (higher confidence) |
 | `tool_is_error == true` | pair every file in the event with every error in the event | `raised` edges |
-| files in event + `recent_files` ring buffer | pairwise | `co_occurs_with` edges |
+| files in a **narrow** event + `recent_files` ring buffer | pairwise | `co_occurs_with` edges |
 | `tool_name == "todo_write"` with `checked: true` | the `item` text | `decision:` node |
 | `tool_name == "bash"` running `git commit -m` | the commit subject line | `decision:` node |
 
@@ -481,6 +481,24 @@ All extraction lives in `kg/extract.py` as **pure functions over the payload dic
 > codebase, so neither can supply a decision. The two sources above are what actually exist.
 > `relates_to` edges are drawn in `store._link_decisions` against the recent-file window,
 > because a commit message or completed todo rarely names files itself.
+
+> **As-built correction (found in real use, 2026-08-07/08).** The plan drew `co_occurs_with`
+> between *every* file an event named, and let all of them into the recent-file window. Two
+> separate explosions followed, and both needed fixing:
+>
+> 1. A single `bash` listing named 30 files and generated 435 edges — a graph with 446 of a
+>    possible 465 edges, very nearly complete and carrying no information at all.
+> 2. After capping event width, a later session *still* went complete (6 nodes, 15 edges),
+>    because mentions were still entering `recent_files`. One incidental grep hit on
+>    `app/auth.py` then linked to everything touched for the remainder of the session.
+>
+> `store._partition_files` and `store._link_co_occurrences` now treat the two kinds of file
+> asymmetrically. Direct files link to each other and to the window, and persist in it.
+> Mentions link *only* to the working set — never to each other — and never persist; above
+> `MAX_CO_OCCURRENCE_FILES` (5) they are dropped entirely. Mentions are deliberately kept in
+> narrow events because a failing test run names the test file only in its output, and that
+> is the single most valuable link the graph draws. The sessions above now produce 4 and 3
+> edges respectively, against 446 and 15.
 
 ### 7.2 Filters — where the feature lives or dies
 

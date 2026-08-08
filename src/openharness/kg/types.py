@@ -133,6 +133,14 @@ class ExtractedBatch:
 
     nodes: tuple[Node, ...] = ()
     edges: tuple[Edge, ...] = ()
+    direct_files: tuple[str, ...] = ()
+    """IDs of files the tool *acted on*, as opposed to merely named in its output.
+
+    Only these drive co-occurrence. A ``bash`` call printing a directory listing
+    mentions dozens of files without the agent working on any of them; linking
+    those pairwise produces a near-complete graph in which co-occurrence means
+    nothing. See ``store._link_co_occurrences``.
+    """
 
     @property
     def is_empty(self) -> bool:
